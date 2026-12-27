@@ -197,6 +197,7 @@ namespace Moraecat.ResourceListCache
         // streamingAssetsPath + "/" + folder + "/" prefix 에 속하는 엔트리만 pruning 대상.
         private readonly Func<string, bool> _scopePredicate;
 
+        private List<Resource> _nativeSnapshot;
         // 3초 메모 캐시
         private List<Resource> _memo;
         private float _memoExpiry;
@@ -232,9 +233,32 @@ namespace Moraecat.ResourceListCache
 
             // 픽커가 열리는 순간 = 곧 썸네일 요청이 쏟아지는 순간. 늦게 등록된
             // 썸네일 리졸버(예: Steam 초기화 후의 Workshop용)도 여기서 반드시 래핑.
-            ResourceListCachePlugin.WrapThumbnailResolvers();
+            ResourceListCachePlugin.BeforeListing();
 
-            // 3초 메모 캐시
+            // Warudo 0.15's catalog is updated by FsNotify. Never hide a new
+            // snapshot behind the old three-second fallback memo.
+            if (ResourceListMemoryCache.TryGetLocal(query, out var snapshot))
+            {
+                if (!ReferenceEquals(_nativeSnapshot, snapshot))
+                {
+                    // The native watcher classifies by any '/Props/' segment,
+                    // including e.g. Plugins/Data/<plugin>/Props. Keep the old
+                    // provider's root scope without mutating Warudo's catalog.
+                    string root = "/" + _folder + "/";
+                    bool InScope(Resource r) => r.uri.LocalPath.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+                    _memo = snapshot.TrueForAll(InScope) ? snapshot : snapshot.FindAll(InScope);
+                    _nativeSnapshot = snapshot;
+                    _memoExpiry = 0;
+                    ResourceListCachePlugin.RecordSnapshot("LOCAL", query, _memo.Count);
+                }
+                return _memo;
+            }
+            _nativeSnapshot = null;
+            return Scan(query);
+        }
+
+        private List<Resource> Scan(string query)
+        {
             float now = Time.time;
             if (_memo != null && now < _memoExpiry)
             {
@@ -398,9 +422,25 @@ namespace Moraecat.ResourceListCache
 
             // 픽커가 열리는 순간 = 곧 썸네일 요청이 쏟아지는 순간. 늦게 등록된
             // 썸네일 리졸버(예: Steam 초기화 후의 Workshop용)도 여기서 반드시 래핑.
-            ResourceListCachePlugin.WrapThumbnailResolvers();
+            ResourceListCachePlugin.BeforeListing();
 
-            // 3초 메모 캐시
+            // Warudo 0.15's catalog is updated by FsNotify. Never hide a new
+            // snapshot behind the old three-second fallback memo.
+            if (ResourceListMemoryCache.TryGetWorkshop(query, out var snapshot))
+            {
+                if (!ReferenceEquals(_memo, snapshot))
+                {
+                    ResourceListCachePlugin.RecordSnapshot("WORKSHOP", query, snapshot.Count);
+                    _memo = snapshot;
+                    _memoExpiry = 0;
+                }
+                return snapshot;
+            }
+            return Scan(query);
+        }
+
+        private List<Resource> Scan(string query)
+        {
             float now = Time.time;
             if (_memo != null && now < _memoExpiry)
             {
@@ -699,6 +739,106 @@ namespace Moraecat.ResourceListCache
         }
     }
 
+    // Only the ZIP's first, bounded modinfo.dat entry is read on workers.
+    // No Unity, Steam or uMod objects may be touched here. Unknown layouts fall
+    // back to the native resolver on the main thread. True + null means no icon.
+    internal static class ModThumbnail
+    {
+        private const int Magic = 0x444F4D55; // UMOD
+        private const int Limit = 16 * 1024 * 1024;
+
+        public static bool TryRead(string path, out byte[] image)
+        {
+            image = null;
+            try
+            {
+                using (var file = new BinaryReader(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
+                {
+                    if (file.ReadInt32() != Magic) return false;
+                    file.ReadInt64();
+                    if (file.ReadUInt32() != 0x04034b50) return false;
+                    file.ReadUInt16(); // ZIP version
+                    if ((file.ReadUInt16() & 9) != 0) return false; // encrypted or deferred sizes
+                    int method = file.ReadUInt16();
+                    if (method != 0 && method != 8) return false;
+                    file.ReadInt64(); // ZIP time and CRC
+                    int packed = file.ReadInt32(), size = file.ReadInt32();
+                    if (packed <= 0 || packed > Limit || size < 24 || size > Limit) return false;
+                    if (file.ReadUInt16() != 11) return false;
+                    int extra = file.ReadUInt16();
+                    if (System.Text.Encoding.ASCII.GetString(file.ReadBytes(11)) != "modinfo.dat") return false;
+                    file.BaseStream.Position += extra;
+                    if (file.BaseStream.Length - file.BaseStream.Position < packed) return false;
+                    byte[] data = file.ReadBytes(packed);
+                    if (data.Length != packed) return false;
+                    using (var source = new MemoryStream(data, false))
+                    using (Stream input = method == 8 ? (Stream)new System.IO.Compression.DeflateStream(
+                        source, System.IO.Compression.CompressionMode.Decompress) : source)
+                    using (var reader = new BinaryReader(input))
+                    {
+                        if (reader.ReadInt32() != Magic) return false;
+                        reader.ReadInt64(); // mod id
+                        if (reader.ReadInt32() != 3) return false;
+                        int flags = reader.ReadInt32();
+                        if ((flags & ~7) != 0) return false;
+                        if ((flags & 2) == 0) return true;
+                        // The last field in v3 is a length-prefixed image. Accept
+                        // only a complete, recognized image ending at the entry boundary.
+                        byte[] body = reader.ReadBytes(size - 20);
+                        if (body.Length != size - 20 || input.ReadByte() != -1) return false;
+                        for (int i = 4; i <= body.Length - 12; i++)
+                        {
+                            if (BitConverter.ToInt32(body, i - 4) != body.Length - i) continue;
+                            if (BitConverter.ToUInt32(body, i) == 0x53504238) // 8BPS
+                                return TryPsdPreview(body, i, out image);
+                            if (!IsImage(body, i)) continue;
+                            image = new byte[body.Length - i];
+                            Buffer.BlockCopy(body, i, image, 0, image.Length);
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+            catch (IOException) { return false; }
+            catch (InvalidDataException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        // Some exporters put a Photoshop document in the icon slot. Electron
+        // can display the JPEG in its standard 0x040c thumbnail resource.
+        private static bool TryPsdPreview(byte[] body, int start, out byte[] image)
+        {
+            image = null;
+            for (int i = start + 26; i <= body.Length - 44; i++)
+            {
+                if (body[i] != '8' || body[i + 1] != 'B' || body[i + 2] != 'I' || body[i + 3] != 'M' ||
+                    body[i + 4] != 4 || body[i + 5] != 12) continue;
+                int header = i + 6 + ((body[i + 6] + 2) & ~1);
+                if (header > body.Length - 36) return false;
+                int size = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(body, header));
+                if (size < 32 || size > body.Length - header - 4) return false;
+                int jpeg = header + 32, bytes = size - 28;
+                if (body[jpeg] != 255 || body[jpeg + 1] != 216 || body[jpeg + bytes - 2] != 255 || body[jpeg + bytes - 1] != 217)
+                    return false;
+                image = new byte[bytes];
+                Buffer.BlockCopy(body, jpeg, image, 0, bytes);
+                return true;
+            }
+            return false;
+        }
+
+        public static bool IsImage(byte[] b, int i = 0)
+        {
+            if (b == null || b.Length - i < 12) return false;
+            uint tag = BitConverter.ToUInt32(b, i);
+            return (tag == 0x474E5089 && BitConverter.ToUInt32(b, i + 4) == 0x0A1A0A0D) ||
+                   (b[i] == 0xFF && b[i + 1] == 0xD8 && b[i + 2] == 0xFF) ||
+                   (tag == 0x46464952 && BitConverter.ToUInt32(b, i + 8) == 0x50424557) ||
+                   tag == 0x38464947;
+        }
+    }
+
     // ─── Plugin ─────────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -708,9 +848,9 @@ namespace Moraecat.ResourceListCache
     [PluginType(
         Id = "Moraecat.ResourceListCache",
         Name = "Resource List Cache",
-        Description = "Prop/Environment/Character/Particle 소스 드롭다운 캐싱으로 응답 속도 개선 + 썸네일 uMod 파싱 메인스레드 가드(픽커 직후 모드 로드 크래시 방지, 한 프레임에 하나씩 + 디스크 썸네일 캐시로 멈춤 방지)",
+        Description = "Warudo의 메모리 목록을 재사용하고 파일 미리보기를 병렬로 읽습니다. 내장 이미지가 없는 창작마당 항목은 Steam 대표 이미지를 캐시합니다.",
         Author = "moraecat",
-        Version = "0.3.0",
+        Version = "0.4.1",
         AssetTypes = new Type[] { },
         NodeTypes = new Type[] { })]
     public class ResourceListCachePlugin : Plugin
@@ -793,26 +933,115 @@ namespace Moraecat.ResourceListCache
             }
         }
 
-        // Keep main-thread marshaling for direct callers as well as the HTTP API.
-        // Hot reload creates new CLR types: identify previous guards by full name,
-        // not just `is`, and never build a recursive chain of guards.
+        // One subscription lookup and one shared image per Workshop item. Covers are
+        // only a fallback for installed items without a usable embedded image.
+        private readonly Dictionary<ulong, Task<byte[]>> _covers = new Dictionary<ulong, Task<byte[]>>();
+        private readonly System.Threading.SemaphoreSlim _downloads = new System.Threading.SemaphoreSlim(3);
+        private Task<Dictionary<ulong, string>> _previews;
+        private float _refreshPreviewsAfter;
 
-        // Why a guard at all (v0.2.0, 2026-08-16): Warudo's /api/thumbnail handler parses
-        // .warudo headers with ModDirectory.GetMod() on a web-server worker thread. uMod is
-        // not thread-safe, so that parse overlapping Mod.Load on the main thread crashed
-        // mono (AV in mono-2.0-bdwgc.dll+0x1D7F83, reproduced 5 times: picking a prop in the
-        // picker and immediately throwing/adding an asset). Marshaling every resolver call
-        // onto the main thread makes the overlap structurally impossible.
-        //
-        // v0.3.0: the guard used to run every thumbnail parse on the main thread back to
-        // back, so opening a picker with ~80 .warudo files froze Warudo for minutes (and
-        // sometimes got it killed). Parsing still happens on the main thread (that is what
-        // prevents the mod-load crash), but now:
-        //  - a disk cache keyed by file path + mtime + size means a file is parsed once, ever;
-        //  - parses are serialized and spaced one per frame, so the UI keeps drawing;
-        //  - concurrent requests for the same URI share one parse;
-        //  - the memory cache is bounded by bytes, and failures are remembered;
-        //  - nothing new starts once the plugin is shutting down.
+        private Task<Dictionary<ulong, string>> PreviewUrls()
+        {
+            if (_previews == null || (_previews.IsCompleted && Time.realtimeSinceStartup >= _refreshPreviewsAfter))
+            {
+                _refreshPreviewsAfter = Time.realtimeSinceStartup + 600f;
+                _previews = LoadPreviewUrls();
+            }
+            return _previews;
+        }
+
+        private async Task<Dictionary<ulong, string>> LoadPreviewUrls()
+        {
+            var urls = new Dictionary<ulong, string>();
+            try
+            {
+                var workshop = Context.PluginManager.GetPlugin<CommunityPlugin>()?.SteamWorkshop;
+                if (workshop != null)
+                {
+                    var items = await workshop.GetSubscribedItems();
+                    if (_destroyed) return urls;
+                    foreach (var item in items)
+                    {
+                        if (item.installed && IsSteamImage(item.previewImageUrl)) urls[item.id] = item.previewImageUrl;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_destroyed) Debug.LogWarning("[ResourceListCache] Steam preview metadata unavailable: " + e.Message);
+            }
+            if (urls.Count == 0) _refreshPreviewsAfter = Time.realtimeSinceStartup + 20f;
+            return urls;
+        }
+
+        internal static bool IsSteamImage(string value)
+        {
+            return Uri.TryCreate(value, UriKind.Absolute, out var u) && u.Scheme == "https"
+                && u.IsDefaultPort && string.IsNullOrEmpty(u.UserInfo)
+                && (u.Host == "images.steamusercontent.com" || u.Host == "steamuserimages-a.akamaihd.net");
+        }
+
+        private async Task<byte[]> WorkshopCover(Uri uri)
+        {
+            string relative = uri.LocalPath.TrimStart('/');
+            int slash = relative.IndexOf('/');
+            if (uri.Authority != "workshop" || slash < 1 || !ulong.TryParse(relative.Substring(0, slash), out ulong id))
+                return null;
+            await UniTask.SwitchToMainThread();
+            if (_destroyed) return null;
+            if (_covers.TryGetValue(id, out var existing)) return await existing;
+            var pending = FetchCover(id);
+            _covers[id] = pending;
+            try { return await pending; }
+            finally { await UniTask.SwitchToMainThread(); _covers.Remove(id); }
+        }
+
+        private async Task<byte[]> FetchCover(ulong id)
+        {
+            string path = Path.Combine(ThumbnailCacheDirectory, "steam-" + id + ".thumb");
+            byte[] stored = await Task.Run(() => GuardedThumbnailResolver.ReadCache(path));
+            if (stored != null && File.GetLastWriteTimeUtc(path) > DateTime.UtcNow.AddDays(-7)) return stored;
+            await UniTask.SwitchToMainThread();
+            if (_destroyed) return null;
+            Task<Dictionary<ulong, string>> pending = PreviewUrls();
+            if (await Task.WhenAny(pending, Task.Delay(4500)) != pending) return stored;
+            if (!(await pending).TryGetValue(id, out string url)) return stored;
+            await _downloads.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await UniTask.SwitchToMainThread();
+                if (_destroyed) return null;
+                using (var request = UnityEngine.Networking.UnityWebRequest.Get(url))
+                {
+                    request.timeout = 7;
+                    request.redirectLimit = 0;
+                    var operation = request.SendWebRequest();
+                    while (!operation.isDone)
+                    {
+                        if (_destroyed || request.downloadedBytes > 8UL * 1024 * 1024)
+                        {
+                            request.Abort();
+                            return stored;
+                        }
+                        await UniTask.Yield();
+                    }
+                    if (request.responseCode != 200 || request.downloadedBytes > 8UL * 1024 * 1024) return stored;
+                    byte[] image = request.downloadHandler.data;
+                    if (!ModThumbnail.IsImage(image)) return stored;
+                    if (!_destroyed) await Task.Run(() => GuardedThumbnailResolver.WriteDiskCache(path, image));
+                    return image;
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_destroyed) Debug.LogWarning("[ResourceListCache] Workshop cover " + id + ": " + e.Message);
+                return stored;
+            }
+            finally { _downloads.Release(); }
+        }
+
+        // Unity, Steam and uMod calls stay on the player thread. Plain files can
+        // be read concurrently without holding up unrelated entries in the picker.
         private class GuardedThumbnailResolver : IResourceUriThumbnailResolver
         {
             public IResourceUriThumbnailResolver Inner;
@@ -822,11 +1051,12 @@ namespace Moraecat.ResourceListCache
             private static readonly object CacheLock = new object();
             private static readonly Dictionary<string, byte[]> Cache = new Dictionary<string, byte[]>();
             private static readonly LinkedList<string> CacheOrder = new LinkedList<string>();
-            private static readonly HashSet<string> Failed = new HashSet<string>();
-            private static readonly Dictionary<string, Task<byte[]>> InFlight = new Dictionary<string, Task<byte[]>>();
             private static readonly System.Threading.SemaphoreSlim MainThreadGate = new System.Threading.SemaphoreSlim(1, 1);
+            private static readonly System.Threading.SemaphoreSlim FileGate = new System.Threading.SemaphoreSlim(3, 3);
             private static long _cacheBytes;
-            private static readonly Dictionary<Type, MethodInfo> FilePathMethods = new Dictionary<Type, MethodInfo>();
+            // One resolver declining a URI must never suppress the others.
+            private readonly Dictionary<string, DateTime> _retryAfter = new Dictionary<string, DateTime>();
+            private readonly Dictionary<string, Task<byte[]>> _inFlight = new Dictionary<string, Task<byte[]>>();
 
             public static void ClearCache()
             {
@@ -834,79 +1064,141 @@ namespace Moraecat.ResourceListCache
                 {
                     Cache.Clear();
                     CacheOrder.Clear();
-                    Failed.Clear();
                     _cacheBytes = 0;
                 }
             }
 
-            public Task<byte[]> Resolve(Uri uri)
+            private bool IsShuttingDown => Owner == null || Owner._destroyed;
+
+            public async Task<byte[]> Resolve(Uri uri)
             {
-                if (uri == null) return Task.FromResult<byte[]>(null);
+                if (uri == null || IsShuttingDown) return null;
+                bool local = Inner is CorePlugin.PersistentDataDirectoryGenericResourceUriThumbnailResolver;
+                bool workshop = Inner is CommunityPlugin.WorkshopGenericResourceUriThumbnailResolver;
+                if ((local && uri.Authority != "data") || (workshop && uri.Authority != "workshop")) return null;
+                bool builtIn = local || workshop;
+                // The native resolver does not support raw .anim files. In particular
+                // don't queue them ahead of actual images or other plugins' resolvers.
+                if (builtIn && uri.LocalPath.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)) return null;
+
+                await UniTask.SwitchToMainThread();
+                if (IsShuttingDown) return null;
+                string source = null;
                 string key = uri.OriginalString;
+                string diskPath = null;
+                if (builtIn)
+                {
+                    try
+                    {
+                        source = ((CorePlugin.LocalGenericResourceUriThumbnailResolver)Inner).ResolveFilePath(uri);
+                        if (string.IsNullOrEmpty(source)) return null;
+                        var info = new FileInfo(source);
+                        if (!info.Exists) return null;
+                        // Invalidate memory, negative and disk entries together after a file update.
+                        key = source.ToLowerInvariant().Replace('\\', '/') + "|" + info.LastWriteTimeUtc.Ticks + "|" + info.Length;
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning("[ResourceListCache] Source lookup failed: " + e.Message);
+                        return null;
+                    }
+                }
+
+                Task<byte[]> task;
                 lock (CacheLock)
                 {
-                    if (Cache.TryGetValue(key, out byte[] hit)) return Task.FromResult(hit);
-                    if (Failed.Contains(key)) return Task.FromResult<byte[]>(null);
-                    if (InFlight.TryGetValue(key, out Task<byte[]> running)) return running;
-                    Task<byte[]> task = ResolveUncached(uri, key);
-                    if (!task.IsCompleted) InFlight[key] = task;
-                    return task;
+                    if (Cache.TryGetValue(key, out byte[] hit)) return hit;
+                    if (_retryAfter.TryGetValue(key, out var until))
+                    {
+                        if (until > DateTime.UtcNow) return null;
+                        _retryAfter.Remove(key);
+                    }
+                    if (!_inFlight.TryGetValue(key, out task))
+                    {
+                        if (source != null) diskPath = DiskCachePath(key);
+                        task = ResolveUncached(uri, key, source, diskPath, workshop);
+                        if (!task.IsCompleted) _inFlight[key] = task;
+                    }
                 }
+                return await task.ConfigureAwait(false);
             }
 
-            private async Task<byte[]> ResolveUncached(Uri uri, string key)
+            private async Task<byte[]> ResolveUncached(Uri uri, string key, string source, string diskPath, bool workshop)
             {
                 try
                 {
-                    // Disk first: no parsing at all for files we have seen before.
-                    string diskPath = DiskCachePath(uri);
-                    if (diskPath != null && File.Exists(diskPath))
-                    {
-                        byte[] stored = File.ReadAllBytes(diskPath);
-                        Remember(key, stored);
-                        return stored;
-                    }
-
                     byte[] result = null;
-                    await MainThreadGate.WaitAsync().ConfigureAwait(false);
-                    try
+                    bool resolved = false;
+                    bool mod = source != null && source.EndsWith(".warudo", StringComparison.OrdinalIgnoreCase);
+                    if (source != null)
                     {
-                        if (IsShuttingDown) return null;
-                        await UniTask.SwitchToMainThread();
-                        if (IsShuttingDown) return null;
-                        Task<byte[]> task = Inner.Resolve(uri);
-                        if (task != null) result = await task;
-                        // Let a frame render before the next queued parse.
-                        await UniTask.SwitchToMainThread();
-                        await UniTask.NextFrame();
-                    }
-                    finally
-                    {
-                        MainThreadGate.Release();
+                        await FileGate.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                            if (IsShuttingDown) return null;
+                            await Task.Run(() =>
+                            {
+                                result = ReadCache(diskPath);
+                                if (result != null) { resolved = true; return; }
+                                if (!mod) return;
+                                resolved = ModThumbnail.TryRead(source, out result);
+                                if (resolved && result != null && !IsShuttingDown) WriteDiskCache(diskPath, result);
+                            }).ConfigureAwait(false);
+                        }
+                        finally { FileGate.Release(); }
                     }
 
-                    if (result == null)
+                    if (!resolved)
                     {
-                        lock (CacheLock) Failed.Add(key);
+                        // Unknown formats retain the native parsing guard, including
+                        // a frame boundary between potentially unsafe uMod operations.
+                        result = await NativeResolve(uri, mod || source == null).ConfigureAwait(false);
+                        if (result != null && !ModThumbnail.IsImage(result) && mod) result = null;
+                        if (result != null && diskPath != null && !IsShuttingDown)
+                            await Task.Run(() => WriteDiskCache(diskPath, result)).ConfigureAwait(false);
+                    }
+                    if (result == null && workshop && !IsShuttingDown)
+                        result = await Owner.WorkshopCover(uri).ConfigureAwait(false);
+                    if (IsShuttingDown) return null;
+                    if (result != null && result.Length > 0) Remember(key, result);
+                    else
+                    {
+                        lock (CacheLock)
+                        {
+                            if (_retryAfter.Count >= 4096) _retryAfter.Clear();
+                            _retryAfter[key] = DateTime.UtcNow.AddSeconds(workshop ? 10 : 30);
+                        }
                         return null;
                     }
-                    Remember(key, result);
-                    if (diskPath != null) WriteDiskCache(diskPath, result);
                     return result;
                 }
                 catch (Exception e)
                 {
-                    Debug.LogWarning("[ResourceListCache] Thumbnail resolve failed for " + key + ": " + e.Message);
-                    lock (CacheLock) Failed.Add(key);
+                    if (!IsShuttingDown)
+                        Debug.LogWarning("[ResourceListCache] Thumbnail resolve failed for " + uri + ": " + e.Message);
                     return null;
                 }
-                finally
-                {
-                    lock (CacheLock) InFlight.Remove(key);
-                }
+                finally { lock (CacheLock) _inFlight.Remove(key); }
             }
 
-            private bool IsShuttingDown => Owner == null || Owner._destroyed;
+            private async Task<byte[]> NativeResolve(Uri uri, bool serialize)
+            {
+                if (serialize) await MainThreadGate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    await UniTask.SwitchToMainThread();
+                    if (IsShuttingDown) return null;
+                    Task<byte[]> task = Inner.Resolve(uri);
+                    byte[] result = task == null ? null : await task;
+                    if (serialize && (result != null || Inner is CorePlugin.LocalGenericResourceUriThumbnailResolver))
+                    {
+                        await UniTask.SwitchToMainThread();
+                        await UniTask.NextFrame();
+                    }
+                    return result;
+                }
+                finally { if (serialize) MainThreadGate.Release(); }
+            }
 
             private static void Remember(string key, byte[] data)
             {
@@ -934,58 +1226,44 @@ namespace Moraecat.ResourceListCache
                 }
             }
 
-            // Key = source file path + modified time + size, so an updated file is re-parsed.
-            private string DiskCachePath(Uri uri)
+            private static string DiskCachePath(string identity)
+            {
+                if (ThumbnailCacheDirectory == null) return null;
+                using (var sha = System.Security.Cryptography.SHA1.Create())
+                {
+                    byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(identity));
+                    return Path.Combine(ThumbnailCacheDirectory, BitConverter.ToString(hash).Replace("-", "") + ".thumb");
+                }
+            }
+
+            public static byte[] ReadCache(string path)
             {
                 try
                 {
-                    string source = SourceFilePath(uri);
-                    if (ThumbnailCacheDirectory == null || string.IsNullOrEmpty(source) || !File.Exists(source)) return null;
-                    var info = new FileInfo(source);
-                    string identity = source.ToLowerInvariant().Replace('\\', '/') + "|" + info.LastWriteTimeUtc.Ticks + "|" + info.Length;
-                    using (var sha = System.Security.Cryptography.SHA1.Create())
-                    {
-                        byte[] hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(identity));
-                        return Path.Combine(ThumbnailCacheDirectory, BitConverter.ToString(hash).Replace("-", string.Empty) + ".thumb");
-                    }
+                    if (path == null || !File.Exists(path) || new FileInfo(path).Length > MemoryBudgetBytes) return null;
+                    byte[] bytes = File.ReadAllBytes(path);
+                    return ModThumbnail.IsImage(bytes) ? bytes : null;
                 }
-                catch
-                {
-                    return null;
-                }
+                catch (IOException) { return null; }
+                catch (UnauthorizedAccessException) { return null; }
             }
 
-            private string SourceFilePath(Uri uri)
+            public static void WriteDiskCache(string path, byte[] data)
             {
-                if (Inner == null) return null;
-                Type type = Inner.GetType();
-                MethodInfo method;
-                lock (FilePathMethods)
-                {
-                    if (!FilePathMethods.TryGetValue(type, out method))
-                    {
-                        method = type.GetMethod("ResolveFilePath", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                            null, new[] { typeof(Uri) }, null);
-                        FilePathMethods[type] = method;
-                    }
-                }
-                return method?.Invoke(Inner, new object[] { uri }) as string;
-            }
-
-            private static void WriteDiskCache(string path, byte[] data)
-            {
+                if (path == null || data == null || data.LongLength > MemoryBudgetBytes) return;
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
-                    string temp = path + ".tmp";
                     File.WriteAllBytes(temp, data);
-                    if (File.Exists(path)) File.Delete(path);
-                    File.Move(temp, path);
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
                 }
                 catch (Exception e)
                 {
                     Debug.LogWarning("[ResourceListCache] Thumbnail disk cache write failed: " + e.Message);
                 }
+                finally { try { if (File.Exists(temp)) File.Delete(temp); } catch (IOException) { } }
             }
         }
 
@@ -1012,7 +1290,7 @@ namespace Moraecat.ResourceListCache
                         try { file.Delete(); removed++; } catch { }
                     }
                 }
-                foreach (var temp in dir.GetFiles("*.tmp")) { try { temp.Delete(); } catch { } }
+                foreach (var temp in dir.GetFiles("*.tmp")) { try { if (temp.LastWriteTimeUtc < DateTime.UtcNow.AddHours(-1)) temp.Delete(); } catch { } }
                 if (removed > 0) Debug.Log("[ResourceListCache] Pruned " + removed + " old thumbnail(s).");
             }
             catch (Exception e)
@@ -1037,6 +1315,18 @@ namespace Moraecat.ResourceListCache
                 if (resolver == null) throw new InvalidOperationException("Thumbnail guard has no inner resolver");
             }
             return resolver;
+        }
+
+        internal static void BeforeListing()
+        {
+            if (_active != null && !_active._destroyed) WrapThumbnailResolvers();
+        }
+
+        internal static void RecordSnapshot(string source, string query, int count)
+        {
+            if (_active == null || _active._destroyed) return;
+            if (source == "WORKSHOP" && count > 0) _active.PreviewUrls();
+            Debug.Log("[ResourceListCache] " + source + " " + query + ": native catalog, " + count + " items");
         }
 
         private static float _lastWrapTime = -999f;
@@ -1076,6 +1366,7 @@ namespace Moraecat.ResourceListCache
                             if (inner != null && !IsThumbnailGuard(inner)) continue;
                             resolver = UnwrapThumbnailGuard(resolver);
                         }
+                        Debug.Log("[ResourceListCache] Thumbnail resolver: " + resolver.GetType().FullName);
                         list[i] = new GuardedThumbnailResolver { Inner = resolver, Owner = _active };
                         wrapped++;
                     }
